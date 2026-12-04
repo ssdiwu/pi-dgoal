@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { APPROVED_MARKER, hasRejectedAuditorMarker, parseAuditorDecision } from "../audit/index.ts";
 import { applyCheckpointEvent, buildPartialReport, type CheckpointState } from "../audit/checkpoint.ts";
-import { appendAuditUsage, buildAuditUsageRecord } from "../audit/usage.ts";
+import { appendAuditUsage, buildAuditUsageRecord, readAuditModelUsage } from "../audit/usage.ts";
 import { buildCheckCliArgs, consumeBufferedLines } from "./index.ts";
 import { getPiInvocation, spawnIsolatedPi, terminateIsolatedPi } from "./process.ts";
 
@@ -33,6 +33,7 @@ export interface IsolatedCheckResult {
   error?: string;
   errorInfo?: IsolatedAuditorErrorInfo;
   usage?: unknown;
+  modelUsage?: { runId: string; entries: NonNullable<ReturnType<typeof readAuditModelUsage>>[] };
   liveness?: IsolatedCheckLivenessState;
 }
 
@@ -172,6 +173,7 @@ export async function runIsolatedPiCheck(args: RunIsolatedPiCheckArgs): Promise<
     let childError: string | undefined;
     let childErrorInfo: IsolatedAuditorErrorInfo | undefined;
     let childAborted = false;
+    let childModelFailed = false;
     let abortReason: "user" | "idle_timeout" | "total_timeout" | undefined;
     let buffer = "";
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -185,6 +187,7 @@ export async function runIsolatedPiCheck(args: RunIsolatedPiCheckArgs): Promise<
     let currentTool: string | undefined;
     let lastSnippet: string | undefined;
     let childUsage: unknown;
+    const modelUsage: NonNullable<ReturnType<typeof readAuditModelUsage>>[] = [];
     const pendingAuditToolArgs = new Map<string, { toolName: string; args: Record<string, unknown> }>();
     let removeAbortListener = () => {};
 
@@ -235,8 +238,13 @@ export async function runIsolatedPiCheck(args: RunIsolatedPiCheckArgs): Promise<
       // processCheckpointLine updates only through its callback; retain the local state for the next event.
       if (line.trim()) {
         try {
-          const raw = JSON.parse(line) as { type?: unknown; message?: { role?: unknown; usage?: unknown } };
-          if (raw.type === "message_end" && raw.message?.role === "assistant") childUsage = raw.message.usage;
+          const raw = JSON.parse(line) as { type?: unknown; message?: Parameters<typeof readAuditModelUsage>[0] & { role?: unknown; stopReason?: unknown } };
+          if (raw.type === "message_end" && raw.message?.role === "assistant") {
+            childUsage = raw.message.usage;
+            childModelFailed ||= raw.message.stopReason === "error";
+            const usage = readAuditModelUsage(raw.message);
+            if (usage) modelUsage.push(usage);
+          }
         } catch { /* tolerant child stream */ }
       }
       const classified = classifyCheckEvent(line);
@@ -294,7 +302,12 @@ export async function runIsolatedPiCheck(args: RunIsolatedPiCheckArgs): Promise<
         ? finish({ approved: parseAuditorDecision(output), aborted: false, output })
         : finish({ approved: false, aborted: false, output, error: childError, errorInfo: childErrorInfo ?? { kind: "unknown" } });
       if (code !== 0 && !output) return finish({ approved: false, aborted: false, output: "", error: truncate(stderrText) || args.messages.piExitCode(code), errorInfo: { kind: "exit", exitCode: code } });
-      finish({ approved: parseAuditorDecision(output), aborted: false, output });
+      finish({
+        approved: parseAuditorDecision(output),
+        aborted: false,
+        output,
+        ...(code === 0 && !childModelFailed && hasExplicitAuditorDecision(output) && modelUsage.length ? { modelUsage: { runId: randomUUID(), entries: modelUsage } } : {}),
+      });
     });
     proc.on("error", () => { if (!abortReason) finish({ approved: false, aborted: false, output: "", error: args.messages.spawnFailed, errorInfo: { kind: "spawn" } }); });
     removeAbortListener = bindAbort(args.signal, () => killProc("user"));

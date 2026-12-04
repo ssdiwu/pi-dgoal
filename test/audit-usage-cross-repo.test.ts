@@ -35,7 +35,8 @@ describe("pi-dgoal 审核账本与 pi-session-insights 聚合联动", () => {
 			usage: {
 				input: 90,
 				output: 10,
-				totalTokens: 100,
+				// totalTokens 恒等于四项之和（与 pi-ai / Pi 的 usage-totals 一致），账本读取端不再信任该字段。
+				totalTokens: 105,
 				cacheRead: 5,
 				cost: { input: 0.05, total: 0.06 },
 			},
@@ -47,8 +48,8 @@ describe("pi-dgoal 审核账本与 pi-session-insights 聚合联动", () => {
 		const summary = rollupAuditUsage(records);
 		expect(records.length).toBe(2);
 		expect(summary.recordCount).toBe(1);
-		expect(summary.totalTokens).toBe(100);
-		expect(summary.byModel[0]).toMatchObject({ model: "openai/gpt-5", totalTokens: 100, totalCost: 0.06, attempts: 1 });
+		expect(summary.totalTokens).toBe(105);
+		expect(summary.byModel[0]).toMatchObject({ model: "openai/gpt-5", totalTokens: 105, totalCost: 0.06, attempts: 1 });
 		expect(summary.totalCost).toBe(0.06);
 	});
 });

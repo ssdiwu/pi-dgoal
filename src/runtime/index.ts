@@ -116,6 +116,7 @@ import {
   spawnIsolatedPi,
   SUBPROCESS_FORCE_KILL_TIMEOUT_MS,
   terminateIsolatedPi,
+  type IsolatedCheckResult,
   type SpawnManagedSubprocess,
 } from "../isolated-pi/index.ts";
 
@@ -429,6 +430,7 @@ const I18N_BUNDLES: I18nBundleV1[] = [
       "notify.proposalDeferred": "计划仍保持待确认。稍后可运行 /dgoal review。",
       "notify.safetyPersistFailed": "安全状态已保留在内存，但当前 SessionManager 的持久化结果不确定；dgoal 已锁定。请重新打开该任务或重启应用，从磁盘最后一条完整记录恢复后再核对：{error}",
       "notify.sessionPersistenceQuarantined": "Pi 会话追加失败，当前 SessionManager 的持久化结果不确定；dgoal 已锁定，避免形成孤儿分支。请重新打开该任务或重启应用，从磁盘最后一条完整记录恢复后再核对：{error}",
+      "notify.auditUsageFailed": "审核结果已保存，父会话的审核用量可能不完整。",
       "notify.sessionPersistenceStillQuarantined": "当前 SessionManager 曾发生会话追加失败，dgoal 仍保持锁定；普通 reload、tree 或 compact 不会解锁。请重新打开该任务或重启应用，从磁盘最后一条完整记录恢复后再核对。",
       "notify.sessionFileTailInvalid": "当前 Pi 会话文件的 JSONL 末尾不完整或不可读取；dgoal 已锁定且不会继续追加。请先修复或更换会话文件，再重新打开任务。",
       "notify.sessionProjectionUnavailable": "当前会话投影尚未完成同步；为避免写入错误分支，dgoal 已暂时锁定。请切换回来或重新加载会话后重试。",
@@ -630,6 +632,7 @@ const I18N_BUNDLES: I18nBundleV1[] = [
       "notify.proposalDeferred": "The plan remains pending. Run /dgoal review when you are ready.",
       "notify.safetyPersistFailed": "The safe state is retained in memory, but this SessionManager has an uncertain persistence result and dgoal is locked. Reopen the task or restart the app, then verify the last complete on-disk checkpoint before resuming: {error}",
       "notify.sessionPersistenceQuarantined": "Pi session append failed, so this SessionManager has an uncertain persistence result. dgoal is locked to avoid an orphan branch. Reopen the task or restart the app, then verify the last complete on-disk checkpoint: {error}",
+      "notify.auditUsageFailed": "The audit result was saved. Parent session usage may be incomplete.",
       "notify.sessionPersistenceStillQuarantined": "This SessionManager previously encountered a session append failure, so dgoal remains locked. A normal reload, tree switch, or compaction will not unlock it. Reopen the task or restart the app, then verify the last complete on-disk checkpoint.",
       "notify.sessionFileTailInvalid": "The Pi session JSONL tail is incomplete or unreadable. dgoal is locked and will not append again. Repair or replace the session file, then reopen the task.",
       "notify.sessionProjectionUnavailable": "The current session projection is not synchronized. dgoal is temporarily locked to prevent writes to the wrong branch; switch back or reload the session and retry.",
@@ -2984,6 +2987,24 @@ function staleCheckResult(scope: AuditorScope, startedGoal: GoalState, revision:
   };
 }
 
+function recordParentAuditUsage(ctx: DgoalContext, scope: AuditorScope, result: AuditorResult): void {
+  const batch = result.modelUsage;
+  if (!batch?.entries.length || !api?.appendUsage || currentSessionManagerIsPoisoned()) return;
+  const manager = ctx.sessionManager as ExtensionContext["sessionManager"] | undefined;
+  if (manager !== currentSessionManager || !manager?.getEntries) return;
+  const kind = "dgoal_audit";
+  try {
+    const recorded = new Set(manager.getEntries().flatMap(entry =>
+      entry.type === "usage" && entry.kind === kind ? [entry.note] : []));
+    for (const [index, entry] of batch.entries.entries()) {
+      const note = `${scope}_check ${batch.runId} #${index + 1}`;
+      if (!recorded.has(note)) api.appendUsage({ ...entry, kind, note });
+    }
+  } catch {
+    safeNotify(ctx, t("notify.auditUsageFailed"), "warning");
+  }
+}
+
 function emitPublicCheckUpdate(onUpdate: ((update: unknown) => void) | undefined, update: { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown> }): void {
   const snapshot = snapshotFromUpdateDetails(update.details);
   if (snapshot) {
@@ -3059,6 +3080,7 @@ async function executeWorkPhaseCheck(params: Record<string, unknown>, onUpdate: 
     : candidate);
   goalRuntimeState.currentGoal = { ...latest, workList: { ...latest.workList!, phases }, updatedAt: Date.now() };
   persistWorkGoal(goalRuntimeState.currentGoal);
+  recordParentAuditUsage(ctx, "phase", result);
   clearCurrentCheckSnapshot();
   safeSetDgoalStatus(ctx, formatStatus(goalRuntimeState.currentGoal));
   safeUpdatePlanOverlay();
@@ -3139,6 +3161,7 @@ async function executeWorkGoalCheck(params: Record<string, unknown>, onUpdate: (
   };
   goalRuntimeState.currentGoal = { ...latest, contract, updatedAt: Date.now() };
   persistWorkGoal(goalRuntimeState.currentGoal);
+  recordParentAuditUsage(ctx, "goal", result);
   clearCurrentCheckSnapshot();
   safeSetDgoalStatus(ctx, formatStatus(goalRuntimeState.currentGoal));
   safeUpdatePlanOverlay();
@@ -5918,6 +5941,7 @@ export interface AuditorResult {
   unavailableCandidates?: string[];
   // 审核 child 的结构化 usage；只用于脱敏账本与上层用量聚合。
   usage?: unknown;
+  modelUsage?: IsolatedCheckResult["modelUsage"];
   // v0.5.2：最终活性状态（收敛态 approved/rejected/auditor_error），供调用方结构化判断
   liveness?: CheckLivenessState;
 }
@@ -7261,7 +7285,7 @@ export function isGoalState(value: unknown): value is GoalState {
   return isPersistedWorkGoal(value);
 }
 // 测试专用：注入 mock api 测 persistWorkGoal 往返。生产代码勿用。
-export function __setApiForTest(mockApi: { appendEntry: <T>(type: string, data: T) => void } | undefined) {
+export function __setApiForTest(mockApi: (Pick<ExtensionAPI, "appendEntry"> & Partial<Pick<ExtensionAPI, "appendUsage">>) | undefined) {
   api = mockApi as unknown as ExtensionAPI;
 }
 

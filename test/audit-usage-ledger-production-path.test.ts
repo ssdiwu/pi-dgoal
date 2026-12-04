@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
+import { runIsolatedPiCheck } from "../src/isolated-pi/index.ts";
 import {
   __getGoalForTest,
   __resetGoalForTest,
@@ -10,6 +12,7 @@ import {
   __setApiForTest,
   __setCompletionAuditorOverrideForTest,
   __setGoalForTest,
+  __setPhaseCheckOverrideForTest,
   __setSpawnManagedSubprocessForTest,
   goalCheckTool,
   phaseCheckTool,
@@ -42,7 +45,7 @@ afterEach(() => {
   __setCompletionAuditorOverrideForTest(undefined);
 });
 
-function fakeAudit(events: object[], pid = 42): void {
+function fakeAudit(events: object[], pid = 42, exitCode = 0): void {
   __setSpawnManagedSubprocessForTest(() => {
     const stdout = new EventEmitter();
     const proc = new EventEmitter() as any;
@@ -55,8 +58,8 @@ function fakeAudit(events: object[], pid = 42): void {
     proc.kill = () => { proc.exitCode = 0; proc.signalCode = "SIGTERM"; };
     setTimeout(() => {
       for (const event of events) stdout.emit("data", `${JSON.stringify(event)}\n`);
-      proc.exitCode = 0;
-      proc.emit("close", 0);
+      proc.exitCode = exitCode;
+      proc.emit("close", exitCode);
     }, 0);
     return proc;
   });
@@ -100,6 +103,159 @@ function setGoalPlan(id: string, phaseStatus: "in_progress" | "done" = "in_progr
 
 const phaseCheck = () => phaseCheckTool.execute("test", { phaseId: 1 }, undefined, undefined, ctx);
 const goalCheck = () => goalCheckTool.execute("test", { summary: "完成", verification: "npm test" }, undefined, undefined, ctx);
+
+const modelUsage = {
+  input: 12, output: 8, cacheRead: 3, cacheWrite: 0, totalTokens: 23,
+  cost: { input: 0.12, output: 0.08, cacheRead: 0.01, cacheWrite: 0, total: 0.21 },
+};
+
+function assistantEnd(text: string, extra: object = {}) {
+  return { type: "message_end", message: {
+    role: "assistant", provider: "actual-provider", model: "actual-model",
+    content: [{ type: "text", text }], usage: modelUsage, ...extra,
+  } };
+}
+
+function usageParent() {
+  const entries: Array<UsageRecord & { type: "usage" }> = [];
+  __setApiForTest({
+    appendEntry: () => {},
+    appendUsage: (entry) => { entries.push({ type: "usage", ...entry }); },
+  });
+  const parentCtx = { ...(ctx as object), sessionManager: { getBranch: () => [], getEntries: () => [...entries] } } as never;
+  return { entries, parentCtx };
+}
+
+test("phase_check records each model call from a successful child only once per audit run", async () => {
+  const { entries, parentCtx } = usageParent();
+  const call = { provider: "actual-provider", model: "actual-model", usage: modelUsage };
+  let runId = "check-1";
+  __setPhaseCheckOverrideForTest(async () => ({
+    approved: false, aborted: false, output: "<REJECTED>", modelUsage: { runId, entries: [call, call] },
+  }));
+  setGoalPlan("parent-usage");
+  const check = () => phaseCheckTool.execute("test", { phaseId: 1 }, undefined, undefined, parentCtx);
+
+  expect((await check()).details?.approved).toBe(false);
+  expect(entries).toEqual([1, 2].map(index => ({
+    type: "usage", kind: "dgoal_audit", ...call, note: `phase_check check-1 #${index}`,
+  })));
+  await check();
+  expect(entries).toHaveLength(2);
+  runId = "check-2";
+  await check();
+  expect(entries).toHaveLength(4);
+});
+
+test("successful child returns both assistant turns and replay fills only missing entries", async () => {
+  const { entries, parentCtx } = usageParent();
+  fakeAudit([assistantEnd("正在检查"), assistantEnd("<REJECTED>")]);
+  setGoalPlan("replay-partial");
+  const check = () => phaseCheckTool.execute("test", { phaseId: 1 }, undefined, undefined, parentCtx);
+  expect((await check()).details?.approved).toBe(false);
+  const first = entries[0];
+  expect(entries).toHaveLength(2);
+  const match = /^phase_check (.+) #1$/.exec(first.note!);
+  expect(match).not.toBeNull();
+  const runId = match![1];
+  const call = { provider: "actual-provider", model: "actual-model", usage: modelUsage };
+  const expected = [1, 2].map(index => ({
+    type: "usage", kind: "dgoal_audit", ...call, note: `phase_check ${runId} #${index}`,
+  }));
+  expect(entries).toEqual(expected);
+  entries.pop();
+  __setPhaseCheckOverrideForTest(async () => ({
+    approved: false, aborted: false, output: "<REJECTED>", modelUsage: { runId, entries: [call, call] },
+  }));
+  await check();
+  expect(entries).toEqual(expected);
+});
+
+test.each(["call_0", ""])("distinct audits count even with reused tool id %j", async (id) => {
+  const { entries, parentCtx } = usageParent();
+  fakeAudit([assistantEnd("<REJECTED>")]);
+  setGoalPlan("colliding-tool-id");
+  for (let i = 0; i < 2; i++) {
+    const check = await phaseCheckTool.execute(id, { phaseId: 1 }, undefined, undefined, parentCtx);
+    expect(check.details?.approved).toBe(false);
+  }
+  expect(entries.map(entry => entry.usage)).toEqual([modelUsage, modelUsage]);
+  expect(new Set(entries.map(entry => entry.note)).size).toBe(2);
+});
+
+test("usage append failure warns and permits the saved goal to complete", async () => {
+  const writes: any[] = [];
+  const notices: string[] = [];
+  const { parentCtx } = usageParent();
+  const context = { ...(parentCtx as any), ui: { ...(ctx as any).ui,
+    notify: (_message: string, level: string) => notices.push(level) } };
+  __setApiForTest({
+    appendEntry: (_type, data) => writes.push(data),
+    appendUsage: () => { throw new Error("statistics unavailable"); },
+  });
+  fakeAudit([assistantEnd("<APPROVED>")]);
+  setGoalPlan("usage-failure", "done");
+  const checked = await goalCheckTool.execute("test", { summary: "完成", verification: "npm test" }, undefined, undefined, context);
+  expect(checked.details?.approved).toBe(true);
+  expect(writes.at(-1)?.goal.contract.goalCheck.status).toBe("approved");
+  expect(__getGoalForTest()?.status).toBe("active");
+  expect(notices).toContain("warning");
+  const finished = await workUpdateTool.execute("test", { target: "goal", status: "done", summary: "完成", verification: "npm test" }, undefined, undefined, context);
+  expect(finished.details?.completed).toBe(true);
+  expect(writes.at(-1)?.goal).toBeNull();
+});
+
+test.each([
+  { message: assistantEnd("<APPROVED>"), exitCode: 1 },
+  { message: assistantEnd("<APPROVED>", { errorMessage: "WebSocket error" }), exitCode: 0 },
+  { message: assistantEnd("<APPROVED>", { stopReason: "error" }), exitCode: 0 },
+  { message: assistantEnd("", { stopReason: "error", errorMessage: "provider failed" }), exitCode: 0 },
+  { message: assistantEnd(""), exitCode: 0 },
+  { message: assistantEnd("<APPROVED>", { usage: { totalTokens: 23 } }), exitCode: 0 },
+])("goal_check excludes failed, empty and incomplete usage results from parent totals", async ({ message, exitCode }) => {
+  const { entries, parentCtx } = usageParent();
+  fakeAudit([message], 42, exitCode);
+  setGoalPlan("excluded-usage", "done");
+  await goalCheckTool.execute("check-excluded", { summary: "完成", verification: "npm test" }, undefined, undefined, parentCtx);
+  expect(entries).toHaveLength(0);
+});
+
+test("goal_check still returns its result when the parent usage store is unavailable", async () => {
+  let writes = 0;
+  __setApiForTest({ appendEntry: () => {}, appendUsage: () => { writes += 1; } });
+  fakeAudit([assistantEnd("<APPROVED>")]);
+  setGoalPlan("no-parent-store", "done");
+  expect((await goalCheck()).details?.approved).toBe(true);
+  expect(writes).toBe(0);
+});
+
+test("isolated audit that times out after receiving usage cannot report parent usage", async () => {
+  __setSpawnManagedSubprocessForTest(() => {
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      exitCode: null,
+      signalCode: null,
+      kill: () => { queueMicrotask(() => proc.emit("close", null)); },
+    });
+    queueMicrotask(() => proc.stdout.emit("data", `${JSON.stringify(assistantEnd("<APPROVED>"))}\n`));
+    return proc as never;
+  });
+  const result = await runIsolatedPiCheck({
+    cwd: process.cwd(), scope: "goal", systemPrompt: "", task: "timeout",
+    totalTimeoutMs: 10,
+    getIdleTimeoutMs: (_liveness, timeout) => timeout,
+    formatLivenessLine: () => "",
+    summarizeProgress: (output) => output,
+    messages: {
+      interrupted: "interrupted", spawnFailed: "spawn failed",
+      piExitCode: (code) => String(code), totalTimeout: () => "timeout",
+    },
+  });
+  expect(result.output).toContain("<APPROVED>");
+  expect(result.errorInfo?.kind).toBe("timeout");
+  expect(result.modelUsage).toBeUndefined();
+});
 
 test("phase rejection wins over a WebSocket error in the same message_end", async () => {
   fakeAudit([{ type: "message_end", message: {

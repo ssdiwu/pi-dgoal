@@ -146,6 +146,8 @@ Anthropic Messages 下，九个 dgoal 工具使用普通工具采样，避开其
 
 ## 独立建检
 
+父会话记账需要 Pi 1.8.0+ 提供的 `pi.appendUsage()`（旧版 Pi 上跳过记账，不影响审核）；`peerDependencies` 按 Pi 约定声明为 `"*"`。每次阶段或目标审核只统计最终给出通过或拒绝结论的那次候选尝试，其中各轮完整、非零的模型用量均计入父会话底栏费用与 `/session` 统计。此前失败并触发回退或重试的尝试不计入。模型复用工具调用 ID 时，各次独立审核仍分别计费。用量写入失败会提示告警，已保存的审核结论仍可用于后续更新。
+
 `phase_check` / `goal_check` 使用 fresh context（新上下文）与受限只读/核验工具运行隔离 Pi 子进程。默认继承当前 session 模型，也可配置最多 3 个有序候选：
 
 ```json
@@ -178,7 +180,7 @@ Anthropic Messages 下，九个 dgoal 工具使用普通工具采样，避开其
 
 ## 测试
 
-开发与验证使用 Pi SDK 1.6.0。
+开发与验证使用 Pi SDK 1.8.0。
 
 ```bash
 npm test                    # Bun 单元与集成测试

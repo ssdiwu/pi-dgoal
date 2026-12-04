@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 
 export interface AuditUsageRecord {
   timestamp: string;
@@ -35,6 +36,29 @@ export function sanitizeAuditUsage(value: unknown): Record<string, unknown> {
     if (Object.keys(cleanCost).length) usage.cost = cleanCost;
   }
   return usage;
+}
+
+/** Only complete usage from Pi's JSON stream can be written as a Pi UsageEntry. */
+export function readAuditModelUsage(message: { provider?: unknown; model?: unknown; usage?: unknown }): Omit<UsageRecord, "kind" | "note"> | undefined {
+  const { provider, model } = message;
+  if (typeof provider !== "string" || !provider || typeof model !== "string" || !model) return undefined;
+  if (!message.usage || typeof message.usage !== "object") return undefined;
+  const raw = message.usage as Record<string, unknown>;
+  const clean = sanitizeAuditUsage(raw);
+  const cost = clean.cost as Record<string, unknown> | undefined;
+  const counters = ["input", "output", "cacheRead", "cacheWrite"];
+  const isCount = (value: unknown) => typeof value === "number" && value >= 0;
+  if (!cost || ![...counters, "total"].every((key) => isCount(cost[key]))) return undefined;
+  if (![...counters, "totalTokens"].every((key) => isCount(clean[key]))) return undefined;
+  const usage = clean as unknown as UsageRecord["usage"];
+  if (usage.totalTokens === 0 && usage.cost.total === 0) return undefined;
+  for (const key of ["cacheWrite1h", "reasoning", "imageOutput"] as const) {
+    const value = finiteNumber(raw[key]);
+    if (value !== undefined && value >= 0) usage[key] = value;
+  }
+  const totalFromProvider = (raw.cost as Record<string, unknown>).totalFromProvider;
+  if (typeof totalFromProvider === "boolean") usage.cost.totalFromProvider = totalFromProvider;
+  return { provider, model, usage };
 }
 
 export function buildAuditUsageRecord(args: {

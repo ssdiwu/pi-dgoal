@@ -48,6 +48,7 @@ npm run test:smoke          # 真实模型 smoke，消耗 token
 | `check-event-classify.test.ts` | child 事件活性、idle timeout 与错误分类 |
 | `auditor-config.test.ts` / `auditor-fallback.test.ts` / `auditor-quota-fallback.test.ts` | 模型候选、预检、技术回退、scope 粘性与业务 rejection 分流 |
 | `audit-checkpoint*.test.ts` | workspace fingerprint、稳定成功命令复用、脱敏、工作区变化与重启恢复 |
+| `session-usage.test.ts` | 独立 Bun 子进程使用离线模型和真实 Pi 1.8.0 `SessionManager` 在临时目录写盘。同一工具调用 ID 发起两次独立审核，再重放第二次结果。重开父会话后，两笔用量共 10 token，费用为 0.25。 |
 | `audit-usage*.test.ts` | 审核 usage ledger、生产事件路径与跨仓库聚合 |
 | `auditor-workspace-cwd.test.ts` | auditor cwd / worktree 推断与 Goal 关闭后 tracker 清理 |
 | `subprocess-supervision.test.ts` / `auditor-abort-listener.test.ts` | detached process group 与 abort listener 收尸 |

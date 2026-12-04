@@ -146,6 +146,8 @@ For Anthropic Messages, the nine dgoal tools use normal tool sampling to stay ou
 
 ## Independent Auditing
 
+Parent-session accounting needs `pi.appendUsage()` from Pi 1.8.0 or later (on older Pi it is skipped and audits are unaffected); `peerDependencies` is `"*"` as Pi requires. For each phase or goal audit, the parent footer cost and `/session` statistics count complete, nonzero model usage from every assistant turn in the final attempt that returned an approval or rejection. Earlier failed candidates and retries are excluded. Separate audits count independently even if the provider reuses a tool call ID. If usage recording fails, dgoal warns and keeps the saved audit result available for subsequent updates.
+
 `phase_check` and `goal_check` run isolated Pi subprocesses with fresh context and limited read/verification tools. They inherit the current session model by default, or use up to three ordered candidates:
 
 ```json
@@ -178,7 +180,7 @@ Configure globally at `~/.pi/agent/pi-dgoal.json` or in trusted projects at `.pi
 
 ## Tests
 
-Development and verification use Pi SDK 1.6.0.
+Development and verification use Pi SDK 1.8.0.
 
 ```bash
 npm test                    # Bun unit/integration suite
