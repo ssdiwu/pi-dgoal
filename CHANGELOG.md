@@ -4,7 +4,13 @@ This project follows the basic format of [Keep a Changelog](https://keepachangel
 
 For new releases, use headings in the format `## [x.y.z] - YYYY-MM-DD`. When an entry can be linked unambiguously to a GitHub issue, append `(#xx)`. Historical entries keep their original heading format.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-04
+
+### Added
+- Added an offline usage-accounting integration test runnable via `npm test`, using the real `SessionManager` to verify persistence and reopen statistics. Two independent audits are started with the same tool call ID, then the second result is replayed. After reopening the parent session, the two usage records total 10 tokens and a cost of 0.25.
+
+### Changed
+- Phase and goal audits count only the final candidate attempt that produced the conclusion toward the parent footer cost and `/session`. Independent audits that reuse or omit a tool call ID are recorded separately. If usage writing fails, a warning is shown and the Goal can still be updated. Accounting relies on `pi.appendUsage()` from Pi 1.8.0 and is skipped on older Pi; `peerDependencies` is declared as `"*"` per Pi convention.
 
 ## [0.8.2] - 2026-11-25
 

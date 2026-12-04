@@ -1,6 +1,6 @@
 {
   "name": "pi-dgoal",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "Pi extension with one Work List and independently selectable execution, goal-check, and staged-check assurance.",
   "type": "module",
   "keywords": [
